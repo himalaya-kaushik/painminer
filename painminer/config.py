@@ -105,6 +105,10 @@ class Config:
     repeat_window_days: int = 7
     repeat_finding_threshold: float = 0.90   # tonight's finding vs a cited finding
     repeat_item_threshold: float = 0.88      # tonight's item vs an earlier item
+    # Retention (sql/retention.sql): after the digest, delete items older than
+    # this many days that produced no finding. 0 disables; the SQL refuses
+    # anything under 14.
+    retention_days: int = 60
 
 
 # Maps a Config field to its .env variable name.
@@ -193,5 +197,8 @@ def load_config() -> Config:
         optional["repeat_finding_threshold"] = float(os.environ["REPEAT_FINDING_THRESHOLD"])
     if os.getenv("REPEAT_ITEM_THRESHOLD"):
         optional["repeat_item_threshold"] = float(os.environ["REPEAT_ITEM_THRESHOLD"])
+
+    if os.getenv("RETENTION_DAYS"):
+        optional["retention_days"] = int(os.environ["RETENTION_DAYS"])
 
     return Config(**values, **optional)

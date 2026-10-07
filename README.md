@@ -35,7 +35,7 @@ overrides (timeouts, run caps, clustering thresholds, digest limits, etc.) and t
 Enable the `vector` extension in the Supabase SQL editor, then run:
 
 ```bash
-for file in sql/schema.sql sql/add_metadata.sql sql/add_thread_id.sql sql/judge.sql sql/queue.sql sql/queue_fair.sql sql/cluster.sql sql/add_pin.sql sql/digest_items.sql; do
+for file in sql/schema.sql sql/add_metadata.sql sql/add_thread_id.sql sql/judge.sql sql/queue.sql sql/queue_fair.sql sql/cluster.sql sql/add_pin.sql sql/digest_items.sql sql/retention.sql; do
   .venv/bin/python -m painminer.tools.migrate "$file"
 done
 .venv/bin/python -m painminer.tools.seed_sources

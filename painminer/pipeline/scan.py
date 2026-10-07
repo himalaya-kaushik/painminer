@@ -84,6 +84,21 @@ def remember_digest(db: DB, config: Config, result, day, progress=print) -> None
         progress(f"Remembering digest items FAILED (non-fatal): {type(exc).__name__}: {exc}")
 
 
+def prune_old_items(db: DB, config: Config, progress=print) -> None:
+    """Delete old items nothing depends on (sql/retention.sql). Runs after the
+    digest is written; best-effort, so a failure only means the database
+    keeps those rows another night."""
+    if config.retention_days <= 0:
+        return
+    try:
+        resp = db.client.rpc(
+            "prune_old_items", {"p_days": config.retention_days, "p_dry_run": False}
+        ).execute()
+        progress(f"Pruned {resp.data} items older than {config.retention_days} days")
+    except Exception as exc:
+        progress(f"Pruning old items FAILED (non-fatal): {type(exc).__name__}: {exc}")
+
+
 def run_scan(
     db: DB,
     llm: LLM,
@@ -212,6 +227,8 @@ def run_scan(
         "findings_created": summary.findings_created,
         "errors": [f"{k}: {v}" for k, v in summary.source_errors.items()],
     }).eq("id", summary.run_id).execute()
+
+    prune_old_items(db, config, progress)
 
     progress("Scan complete.")
     return summary
