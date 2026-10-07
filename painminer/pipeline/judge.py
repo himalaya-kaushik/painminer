@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass, field
 
 import openai
@@ -219,6 +221,35 @@ def commit_judgement(db: DB, item_id: int, findings: list[dict]) -> int:
     return resp.data if isinstance(resp.data, int) else len(findings)
 
 
+def _run_parallel(fn, items: list[dict], workers: int):
+    """Yield (item, result, exc) for each item, in input order.
+
+    With workers > 1 the calls run on a thread pool; the caller still sees
+    results one at a time, in order, on its own thread. Only `fn` runs on the
+    pool, so the caller keeps every DB write single-threaded. Close the
+    generator (contextlib.closing) when abandoning it early: that cancels the
+    calls not yet started.
+    """
+    if workers <= 1:
+        for item in items:
+            try:
+                yield item, fn(item), None
+            except Exception as exc:   # noqa: BLE001 — caller decides
+                yield item, None, exc
+        return
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [(item, pool.submit(fn, item)) for item in items]
+        try:
+            for item, fut in futures:
+                try:
+                    yield item, fut.result(), None
+                except Exception as exc:   # noqa: BLE001 — caller decides
+                    yield item, None, exc
+        finally:
+            for _, fut in futures:
+                fut.cancel()
+
+
 # --- run --------------------------------------------------------------------
 
 def run_judge(
@@ -260,7 +291,13 @@ def run_judge(
             summary.items_judged + summary.items_failed
         ) >= max_items
 
-    consecutive_llm_errors = 0   # resets on any successful LLM call
+    workers = max(1, config.llm_concurrency)
+    # The abort threshold counts failed calls, and up to `workers` of them are
+    # in flight at once: one Machine B stall fails a whole round together. So
+    # scale it, keeping the wall-clock tolerance of the serial loop (three
+    # stalled rounds, not one).
+    max_consecutive = MAX_CONSECUTIVE_LLM_ERRORS * workers
+    consecutive_llm_errors = 0   # resets on any item whose LLM work completes
 
     def _handle_llm_error(item: dict, exc: Exception) -> None:
         """A single LLM call failed after its own internal retries.
@@ -286,116 +323,159 @@ def run_judge(
         else:
             queue_ops.release(db, item["id"])
         consecutive_llm_errors += 1
-        if consecutive_llm_errors >= MAX_CONSECUTIVE_LLM_ERRORS:
+        if consecutive_llm_errors >= max_consecutive:
             raise PreflightError(
                 f"{consecutive_llm_errors} consecutive LLM errors mid-run "
                 f"(last: {exc}); aborting — this looks like a genuine outage, "
                 "not a blip."
             ) from exc
 
-    def _process(item: dict) -> None:
-        """Triage (pass 1) then, for survivors, deep read (pass 2). Updates
-        summary/thread_counts in place. May raise PreflightError — only on a
-        sustained run of LLM errors (see _handle_llm_error).
+    def _triage(item: dict) -> dict:
+        return llm.triage((item["raw_text"] or "")[: config.triage_max_chars])
 
-        Both calls share ONE try/except and the error streak resets only once
-        an item's LLM work fully completes: resetting right after a triage
-        success would let a healthy triage endpoint mask a broken deep-read
-        endpoint forever (every new item's triage success would zero the
-        streak before deep read ever got 3 in a row), which would silently
-        spin — releasing and re-claiming items — rather than ever detecting
-        the outage.
+    def _deep_read(item: dict) -> JudgeResult:
+        context = None
+        if context_fetcher is not None and client is not None:
+            context = context_fetcher(item, client, max_chars=config.thread_context_chars)
+        return judge_item(
+            llm,
+            item["raw_text"] or "",
+            context=context,
+            engagement=item.get("metadata") or None,
+            build_min_points=config.build_min_points,
+            build_min_comments=config.build_min_comments,
+        )
+
+    def _at_cap(item: dict) -> bool:
+        return thread_counts.get(thread_key(item), 0) >= MAX_FINDINGS_PER_THREAD
+
+    def _release_all(items: list[dict]) -> None:
+        for item in items:
+            queue_ops.release(db, item["id"])   # give it back
+
+    def _process_batch(batch: list[dict]) -> None:
+        """Triage (pass 1) every item in the batch, then deep-read (pass 2)
+        the survivors. Updates summary/thread_counts in place. May raise
+        PreflightError — only on a sustained run of LLM errors.
+
+        Phased rather than item by item for two reasons. LLM calls run on up
+        to `workers` threads (LM Studio batches concurrent requests), while
+        every DB write and summary update stays here on the calling thread.
+        And consecutive calls share a system prompt, so Machine B reuses its
+        cached prefix instead of re-reading the other pass's prompt each time.
+
+        The error streak resets only once an item's LLM work fully completes:
+        a triage success alone doesn't count, or a healthy triage endpoint
+        would mask a broken deep-read endpoint forever (every new item's
+        triage success would zero the streak before deep read ever got N in a
+        row), which would silently spin — releasing and re-claiming items —
+        rather than ever detecting the outage.
         """
         nonlocal consecutive_llm_errors
-        key = thread_key(item)
-        if thread_counts.get(key, 0) >= MAX_FINDINGS_PER_THREAD:
-            commit_judgement(db, item["id"], [])   # thread at cap: retire, no call
-            summary.capped_items += 1
+        todo: list[dict] = []
+        for item in batch:
+            if _at_cap(item):
+                commit_judgement(db, item["id"], [])   # thread at cap: retire, no call
+                summary.capped_items += 1
+            else:
+                todo.append(item)
+        if not todo:
+            return
+        if _budget_hit():
+            summary.stopped_on_budget = True
+            _release_all(todo)
             return
 
-        text = item["raw_text"] or ""
-        try:
-            verdict = llm.triage(text[: config.triage_max_chars])
-            if not verdict.get("worth_reading"):
+        survivors: list[dict] = []
+        with closing(_run_parallel(_triage, todo, workers)) as results:
+            for item, verdict, exc in results:
+                if exc is not None:
+                    if not isinstance(exc, openai.APIError):
+                        raise exc
+                    _handle_llm_error(item, exc)
+                    continue
+                if verdict.get("worth_reading"):
+                    survivors.append(item)
+                    continue
                 commit_judgement(db, item["id"], [])
                 summary.items_judged += 1
                 summary.empty_results += 1
                 summary.triaged_out += 1
                 consecutive_llm_errors = 0
-                return
-
-            summary.deep_reads += 1
-            context = None
-            if context_fetcher is not None and client is not None:
-                context = context_fetcher(item, client, max_chars=config.thread_context_chars)
-            result = judge_item(
-                llm,
-                text,
-                context=context,
-                engagement=item.get("metadata") or None,
-                build_min_points=config.build_min_points,
-                build_min_comments=config.build_min_comments,
-            )
-        except openai.APIError as exc:
-            _handle_llm_error(item, exc)
+        if not survivors:
             return
-        consecutive_llm_errors = 0   # both calls succeeded
+        if _budget_hit():
+            summary.stopped_on_budget = True
+            _release_all(survivors)
+            return
 
-        if result.ok and result.findings is not None:
-            allowed = cap_for_thread(thread_counts, key, len(result.findings))
-            try:
-                n = commit_judgement(db, item["id"], result.findings[:allowed])
-            except PostgrestAPIError:
-                # The DB rejected this item's findings (bad content, not an
-                # outage — an outage fails mark_failed too and still raises).
-                # Retire the one item rather than killing the whole run.
-                queue_ops.mark_failed(db, item["id"])
-                summary.items_failed += 1
-                return
-            thread_counts[key] = thread_counts.get(key, 0) + n
-            summary.items_judged += 1
-            summary.findings_created += n
-            if not result.findings:
-                summary.empty_results += 1
-        else:
+        summary.deep_reads += len(survivors)
+        with closing(_run_parallel(_deep_read, survivors, workers)) as results:
+            for item, result, exc in results:
+                if exc is not None:
+                    if not isinstance(exc, openai.APIError):
+                        raise exc
+                    _handle_llm_error(item, exc)
+                    continue
+                consecutive_llm_errors = 0   # both calls succeeded
+                _commit_result(item, result)
+
+    def _commit_result(item: dict, result: JudgeResult) -> None:
+        if not (result.ok and result.findings is not None):
             queue_ops.mark_failed(db, item["id"])
             summary.items_failed += 1
+            return
+        if _at_cap(item):
+            # Another item from this thread, judged in the same batch, filled
+            # the cap first. Retire it as the serial loop would have.
+            commit_judgement(db, item["id"], [])
+            summary.capped_items += 1
+            return
+        key = thread_key(item)
+        allowed = cap_for_thread(thread_counts, key, len(result.findings))
+        try:
+            n = commit_judgement(db, item["id"], result.findings[:allowed])
+        except PostgrestAPIError:
+            # The DB rejected this item's findings (bad content, not an
+            # outage — an outage fails mark_failed too and still raises).
+            # Retire the one item rather than killing the whole run.
+            queue_ops.mark_failed(db, item["id"])
+            summary.items_failed += 1
+            return
+        thread_counts[key] = thread_counts.get(key, 0) + n
+        summary.items_judged += 1
+        summary.findings_created += n
+        if not result.findings:
+            summary.empty_results += 1
 
     # Round-robin across enabled sources so a high-volume source (HN) can't
     # drain the budget before the others are reached (§6). Each cycle claims a
-    # small batch per source; a source that returns nothing drops out of the
-    # rotation. With no sources listed we fall back to a single global claim.
+    # small batch per source and judges the cycle's claims together; a source
+    # that returns nothing drops out of the rotation. With no sources listed
+    # we fall back to a single global claim.
     rows = db.table("sources").select("name").eq("enabled", True).order("name").execute().data
     active: list[str | None] = [r["name"] for r in rows] or [None]
 
     try:
         while active and not _budget_hit() and not _limit_hit():
-            progressed = False
+            cycle: list[dict] = []
             for name in list(active):
-                if _budget_hit() or _limit_hit():
-                    break
                 n = PER_SOURCE_CLAIM
                 if max_items is not None:
-                    n = min(n, max_items - (summary.items_judged + summary.items_failed))
+                    n = min(n, max_items - (summary.items_judged + summary.items_failed) - len(cycle))
                     if n <= 0:
                         break
                 batch = queue_ops.claim(db, n, source=name)
                 if not batch:
                     active.remove(name)          # this source is drained
                     continue
-                progressed = True
-                for item in batch:
-                    if _budget_hit() or _limit_hit():
-                        queue_ops.release(db, item["id"])   # give it back
-                        if _budget_hit():
-                            summary.stopped_on_budget = True
-                        break
-                    _process(item)
-                if progress is not None:
-                    progress(summary)
-                if summary.stopped_on_budget:
-                    break
-            if not progressed:
+                cycle.extend(batch)
+            if not cycle:
+                break
+            _process_batch(cycle)
+            if progress is not None:
+                progress(summary)
+            if summary.stopped_on_budget:
                 break
     finally:
         if owns_client and client is not None:

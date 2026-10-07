@@ -21,8 +21,9 @@ from painminer.net import force_ipv4
 # No IPv6 egress on Machine A: force IPv4 before any client opens a connection.
 force_ipv4()
 
-# The tables defined in schema.sql. Used to guard against typos in table names.
-TABLES = ("sources", "items", "findings", "clusters", "feedback", "runs")
+# The tables defined in schema.sql (plus digest_items.sql). Used to guard
+# against typos in table names.
+TABLES = ("sources", "items", "findings", "clusters", "feedback", "runs", "digest_items")
 
 Row = dict[str, Any]
 

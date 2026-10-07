@@ -38,6 +38,11 @@ class Config:
     # budget being shorter than a model load.
     llm_timeout_seconds: float = 120.0
     llm_api_key: str = "lm-studio"     # LM Studio ignores it; the SDK needs one
+    # Judge-stage LLM calls in flight at once. LM Studio (0.4.2+, llama.cpp and
+    # MLX engines) batches concurrent requests, so total throughput rises with
+    # this up to the model's "Max Concurrent Predictions" setting; past that,
+    # requests just queue on Machine B. 1 = the old one-call-at-a-time loop.
+    llm_concurrency: int = 1
     # `build` engagement rule: a launch with no stated problem still counts if
     # the submission cleared one of these (configurable).
     build_min_points: int = 50
@@ -94,6 +99,12 @@ class Config:
     # they don't depend on the model obeying the prompt.
     digest_someone_built_cap: int = 5  # max items under "Someone built"
     digest_total_cap: int = 20         # max items across the whole briefing
+    # Cross-night repeat filter (pipeline/repeats.py): leave out stories a
+    # digest in the last `repeat_window_days` already reported. 0 disables it.
+    # Thresholds are cosine similarities, calibrated on a week of real digests.
+    repeat_window_days: int = 7
+    repeat_finding_threshold: float = 0.90   # tonight's finding vs a cited finding
+    repeat_item_threshold: float = 0.88      # tonight's item vs an earlier item
 
 
 # Maps a Config field to its .env variable name.
@@ -135,6 +146,8 @@ def load_config() -> Config:
         optional["max_run_minutes"] = int(os.environ["MAX_RUN_MINUTES"])
     if os.getenv("LLM_TIMEOUT_SECONDS"):
         optional["llm_timeout_seconds"] = float(os.environ["LLM_TIMEOUT_SECONDS"])
+    if os.getenv("LLM_CONCURRENCY"):
+        optional["llm_concurrency"] = int(os.environ["LLM_CONCURRENCY"])
     if os.getenv("LLM_API_KEY"):
         optional["llm_api_key"] = os.environ["LLM_API_KEY"]
     if os.getenv("BUILD_MIN_POINTS"):
@@ -173,5 +186,12 @@ def load_config() -> Config:
         optional["digest_someone_built_cap"] = int(os.environ["DIGEST_SOMEONE_BUILT_CAP"])
     if os.getenv("DIGEST_TOTAL_CAP"):
         optional["digest_total_cap"] = int(os.environ["DIGEST_TOTAL_CAP"])
+
+    if os.getenv("REPEAT_WINDOW_DAYS"):
+        optional["repeat_window_days"] = int(os.environ["REPEAT_WINDOW_DAYS"])
+    if os.getenv("REPEAT_FINDING_THRESHOLD"):
+        optional["repeat_finding_threshold"] = float(os.environ["REPEAT_FINDING_THRESHOLD"])
+    if os.getenv("REPEAT_ITEM_THRESHOLD"):
+        optional["repeat_item_threshold"] = float(os.environ["REPEAT_ITEM_THRESHOLD"])
 
     return Config(**values, **optional)

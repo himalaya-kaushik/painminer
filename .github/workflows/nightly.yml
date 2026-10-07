@@ -144,6 +144,10 @@ jobs:
           TELEGRAM_CHAT_ID:     ${{ secrets.TELEGRAM_CHAT_ID }}
           LLM_BASE_URL:         http://llm-host:1234/v1
           VAULT_NEWSLETTERS_DIR: ${{ github.workspace }}/vault/Newsletters
+          # Judge calls in flight at once; LM Studio batches them. Keep at or
+          # below the model's "Max Concurrent Predictions" on Machine B.
+          # Set to 1 to go back to one call at a time.
+          LLM_CONCURRENCY:      4
         run: python -m painminer.tools.run_pipeline 2>&1 | tee /tmp/pipeline-output.log
 
       - name: Upload digest

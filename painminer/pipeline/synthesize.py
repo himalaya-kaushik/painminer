@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from painminer.config import Config
 from painminer.db import DB
@@ -24,6 +24,7 @@ from painminer.prompt import (
     SYNTHESIS_SECTIONS,
     build_synthesis_messages,
 )
+from painminer.pipeline import repeats
 from painminer.pipeline.rank import SINGLE_SHOT_KINDS
 
 
@@ -36,6 +37,9 @@ class SynthesisResult:
     findings_index: dict[int, dict] = field(default_factory=dict)
     n_findings: int = 0
     raw: str = ""
+    # (section, index) -> headline+body embedding, for remembering the digest
+    # (pipeline/repeats.py). Empty when embedding failed or was skipped.
+    item_vectors: dict[tuple[str, int], list[float]] = field(default_factory=dict)
 
     @property
     def is_empty(self) -> bool:
@@ -300,10 +304,31 @@ def synthesize_night(
     config: Config,
     *,
     run_started_at: str | None = None,
+    day: date | None = None,
 ) -> SynthesisResult:
-    """Run pass 3 over tonight's findings + the recurring shortlist."""
+    """Run pass 3 over tonight's findings + the recurring shortlist.
+
+    `day` is the digest's date (default today); the repeat filter compares
+    against digests from the week before it."""
     since = _since(run_started_at)
+    day = day or date.today()
     findings, index = gather_tonight(db, since)
+    recent = None
+    if config.repeat_window_days > 0:
+        try:
+            recent = repeats.load_recent(db, day, config.repeat_window_days)
+            findings, dropped = repeats.drop_repeat_findings(
+                db, findings, recent, config.repeat_finding_threshold
+            )
+            print(f"repeat filter: {len(dropped)} of tonight's findings already "
+                  f"reported in the last {config.repeat_window_days} days", flush=True)
+            for f, matched, score in dropped:
+                print(f"  - {score:.3f} {f.get('statement', '')[:90]!r}\n"
+                      f"      was {matched[:90]!r}", flush=True)
+        except Exception as exc:   # best-effort: never cost the night's digest
+            recent = None
+            print(f"repeat filter skipped (findings): {type(exc).__name__}: {exc}",
+                  flush=True)
     # Index keeps every finding (so a cited id still resolves its url/cluster
     # even if it was cut from the prompt); only the prompt block is capped.
     shortlist = shortlist_block(db, config)
@@ -330,6 +355,22 @@ def synthesize_night(
         )
         max_findings = max(1, len(selected) // 2)
     result = drop_duplicate_stories(result)
+    if config.repeat_window_days > 0:
+        try:
+            result.item_vectors = repeats.embed_items(llm, result.sections)
+            if recent is not None:
+                result.sections, result.item_vectors, dropped_items = repeats.drop_repeat_items(
+                    result.sections, result.item_vectors, recent,
+                    config.repeat_item_threshold,
+                )
+                print(f"repeat filter: dropped {len(dropped_items)} written items "
+                      "already in a recent digest", flush=True)
+                for item, matched, score in dropped_items:
+                    print(f"  - {score:.3f} {item.get('headline', '')[:90]!r}\n"
+                          f"      was {matched[:90]!r}", flush=True)
+        except Exception as exc:   # best-effort: never cost the night's digest
+            print(f"repeat filter skipped (items): {type(exc).__name__}: {exc}",
+                  flush=True)
     return apply_caps(
         result,
         someone_built_cap=config.digest_someone_built_cap,

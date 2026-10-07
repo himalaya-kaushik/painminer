@@ -25,6 +25,7 @@ from painminer.pipeline import cluster as cluster_stage
 from painminer.pipeline import dedupe as dedupe_stage
 from painminer.pipeline import judge as judge_stage
 from painminer.pipeline import rank as rank_stage
+from painminer.pipeline import repeats
 from painminer.pipeline import synthesize as synth_stage
 from painminer.config import Config, load_config
 from painminer.db import DB
@@ -69,6 +70,18 @@ class ScanSummary:
 
 def _noop(_msg: str) -> None:
     pass
+
+
+def remember_digest(db: DB, config: Config, result, day, progress=print) -> None:
+    """Record tonight's digest items for the repeat filter. Best-effort: a
+    failure here must not touch the digest that was already written."""
+    if config.repeat_window_days <= 0 or result.is_empty:
+        return
+    try:
+        n = repeats.remember_digest(db, result.sections, result.item_vectors, day)
+        progress(f"Remembered {n} digest items for the repeat filter")
+    except Exception as exc:
+        progress(f"Remembering digest items FAILED (non-fatal): {type(exc).__name__}: {exc}")
 
 
 def run_scan(
@@ -178,14 +191,16 @@ def run_scan(
     # --- pass 3: synthesis + the digest document (§3, §4) --------------------
     progress("Synthesising the night…")
     try:
+        day = date_cls.today()
         result = synth_stage.synthesize_night(
-            db, llm, config, run_started_at=run_started_iso
+            db, llm, config, run_started_at=run_started_iso, day=day
         )
         summary.synthesis = result
-        markdown = document_stage.render_markdown(result, day=date_cls.today())
+        markdown = document_stage.render_markdown(result, day=day)
         path = document_stage.write_digest(markdown, digests_dir=config.digests_dir)
         summary.digest_path = str(path)
         progress(f"Wrote digest {path} ({result.n_findings} findings synthesised)")
+        remember_digest(db, config, result, day, progress)
     except Exception as exc:   # synthesis must not lose an otherwise-good run
         summary.synthesis_error = f"{type(exc).__name__}: {exc}"
         progress(f"Synthesis FAILED: {exc}")

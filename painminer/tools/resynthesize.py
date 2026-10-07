@@ -37,17 +37,19 @@ def main() -> int:
     db = DB.from_config()
     llm = LLM(config)
 
-    result = synth_stage.synthesize_night(db, llm, config, run_started_at=args.since)
+    day = date_cls.fromisoformat(args.day) if args.day else date_cls.today()
+    result = synth_stage.synthesize_night(db, llm, config, run_started_at=args.since,
+                                          day=day)
     print(f"{result.n_findings} findings; empty={result.is_empty}; "
           f"summary={result.night_summary[:120]!r}", flush=True)
     if result.is_empty:
         print("Synthesis still empty; nothing written or sent.", file=sys.stderr)
         return 1
 
-    day = date_cls.fromisoformat(args.day) if args.day else date_cls.today()
     path = document.write_digest(document.render_markdown(result, day=day),
                                  digests_dir=config.digests_dir)
     print(f"Wrote {path}", flush=True)
+    scan.remember_digest(db, config, result, day, progress=lambda m: print(m, flush=True))
 
     summary = scan.ScanSummary()
     summary.synthesis, summary.digest_path = result, str(path)
