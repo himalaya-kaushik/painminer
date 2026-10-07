@@ -318,7 +318,8 @@ def synthesize_night(
         try:
             recent = repeats.load_recent(db, day, config.repeat_window_days)
             findings, dropped = repeats.drop_repeat_findings(
-                db, findings, recent, config.repeat_finding_threshold
+                db, findings, recent, config.repeat_finding_threshold,
+                confirm=llm.same_story, max_checks=config.repeat_max_checks,
             )
             print(f"repeat filter: {len(dropped)} of tonight's findings already "
                   f"reported in the last {config.repeat_window_days} days", flush=True)
@@ -362,6 +363,7 @@ def synthesize_night(
                 result.sections, result.item_vectors, dropped_items = repeats.drop_repeat_items(
                     result.sections, result.item_vectors, recent,
                     config.repeat_item_threshold,
+                    confirm=llm.same_story, max_checks=config.repeat_max_checks,
                 )
                 print(f"repeat filter: dropped {len(dropped_items)} written items "
                       "already in a recent digest", flush=True)

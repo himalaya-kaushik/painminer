@@ -72,3 +72,8 @@ begin
     return n;
 end;
 $$;
+
+-- Only the pipeline (service role) may prune. Functions are executable by
+-- PUBLIC by default, which would let the anon key call this over PostgREST.
+revoke execute on function prune_old_items(integer, boolean, integer) from public, anon, authenticated;
+grant execute on function prune_old_items(integer, boolean, integer) to service_role;

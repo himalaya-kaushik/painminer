@@ -101,10 +101,13 @@ class Config:
     digest_total_cap: int = 20         # max items across the whole briefing
     # Cross-night repeat filter (pipeline/repeats.py): leave out stories a
     # digest in the last `repeat_window_days` already reported. 0 disables it.
-    # Thresholds are cosine similarities, calibrated on a week of real digests.
+    # Thresholds are the cosine similarity at which a past text becomes a
+    # candidate; the LLM then confirms it is the same story. Calibrated on a
+    # week of real digests: true repeats scored 0.88-0.97.
     repeat_window_days: int = 7
-    repeat_finding_threshold: float = 0.90   # tonight's finding vs a cited finding
-    repeat_item_threshold: float = 0.88      # tonight's item vs an earlier item
+    repeat_finding_threshold: float = 0.86   # tonight's finding vs a cited finding
+    repeat_item_threshold: float = 0.85      # tonight's item vs an earlier item
+    repeat_max_checks: int = 60              # LLM confirmations per stage, per night
     # Retention (sql/retention.sql): after the digest, delete items older than
     # this many days that produced no finding. 0 disables; the SQL refuses
     # anything under 14.
@@ -198,6 +201,8 @@ def load_config() -> Config:
     if os.getenv("REPEAT_ITEM_THRESHOLD"):
         optional["repeat_item_threshold"] = float(os.environ["REPEAT_ITEM_THRESHOLD"])
 
+    if os.getenv("REPEAT_MAX_CHECKS"):
+        optional["repeat_max_checks"] = int(os.environ["REPEAT_MAX_CHECKS"])
     if os.getenv("RETENTION_DAYS"):
         optional["retention_days"] = int(os.environ["RETENTION_DAYS"])
 

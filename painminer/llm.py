@@ -33,6 +33,19 @@ from painminer.prompt import (
 )
 
 MAX_NETWORK_ATTEMPTS = 3          # §7.6: three attempts, then fail
+
+# Checked on 14 real pairs from Sep 30 - Oct 7 2026: every different-paper
+# pair kept apart, every true repeat caught except one borderline pair
+# (India vs global Q3 funding), which it kept.
+SAME_STORY_PROMPT = (
+    "You check a news digest for repeats. Decide whether two short texts report "
+    "the SAME specific story: the same paper, model, product, release, launch, "
+    "funding round, deal, hire, or event. Two different papers, products or "
+    "companies on the same topic are NOT the same story, however similar the "
+    "topic. A follow-up with genuinely new facts about the same thing (e.g. a "
+    "model now generally available after a gated preview) IS the same story. "
+    'Answer with a JSON object {"same": true|false}.'
+)
 _RETRYABLE = (APIConnectionError, APITimeoutError)
 
 
@@ -222,3 +235,39 @@ class LLM:
                 if attempt < MAX_NETWORK_ATTEMPTS:
                     time.sleep(min(2 ** (attempt - 1), 5))
         return False   # on persistent failure, don't merge (safer: new cluster)
+
+    # --- repeat filter (pipeline/repeats.py) --------------------------------
+
+    def same_story(self, text_a: str, text_b: str) -> bool:
+        """Repeat-filter check: do two digest texts report the same specific
+        story? Embedding similarity only nominates candidates, because two
+        different papers on one narrow topic score as high as a true repeat
+        (OSCAR vs WUSH-KV, both 2-bit KV quantization: 0.924). On persistent
+        failure answers False, so the item is kept.
+        """
+        schema = {
+            "type": "object",
+            "properties": {"same": {"type": "boolean"}},
+            "required": ["same"],
+            "additionalProperties": False,
+        }
+        for attempt in range(1, MAX_NETWORK_ATTEMPTS + 1):
+            try:
+                resp = self.client.chat.completions.create(
+                    model=self.model,
+                    messages=[
+                        {"role": "system", "content": SAME_STORY_PROMPT},
+                        {"role": "user", "content": f"A: {text_a}\nB: {text_b}"},
+                    ],
+                    temperature=0,
+                    response_format=_response_format("same_story", schema),
+                    extra_body={"reasoning_effort": "none"},
+                    max_tokens=20,
+                )
+                return bool(json.loads(resp.choices[0].message.content or "{}").get("same"))
+            except _RETRYABLE:
+                if attempt < MAX_NETWORK_ATTEMPTS:
+                    time.sleep(min(2 ** (attempt - 1), 5))
+            except Exception:   # a 4xx or garbled answer: not worth a retry
+                return False
+        return False   # on persistent failure, keep the item

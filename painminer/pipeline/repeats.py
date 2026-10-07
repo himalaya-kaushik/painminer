@@ -12,9 +12,12 @@ against the last `repeat_window_days` of digests (the digest_items table):
   2. After synthesis: a written item that matches an earlier digest item is
      dropped. Catches a repeat whose findings slipped under check 1.
 
-Thresholds were calibrated on Sep 29 - Oct 5 2026 with bge-small: same-story
-finding pairs scored 0.90-0.97, while distinct papers on the same topic reach
-0.89; same-story items 0.90-0.93, the closest distinct pair 0.85.
+Similarity alone cannot decide: true repeats score 0.88-0.97 (bge-small), but
+two different papers on one narrow topic score as high (OSCAR vs WUSH-KV, both
+2-bit KV quantization: 0.924). So similarity only nominates candidates, and
+`confirm` (LLM.same_story) makes the call on the closest few. A failed or
+missing confirmation keeps the item, and at most `max_checks` confirmations
+run per night, so the filter can only ever cost a bounded few seconds.
 
 Every function here is best-effort: callers catch any exception and carry on
 without the filter, so a missing table or an embedding outage can never cost
@@ -25,6 +28,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from typing import Callable
 
 import numpy as np
 
@@ -32,12 +36,16 @@ from painminer.db import DB
 from painminer.pipeline.embed import parse_vector
 
 CHUNK = 100   # ids per PostgREST in_() request, as elsewhere
+CANDIDATES = 3   # closest past texts confirmed per finding/item
+
+Confirm = Callable[[str, str], bool]
 
 
 @dataclass
 class RecentDigests:
     """What the last week of digests covered."""
     item_headlines: list[str] = field(default_factory=list)
+    item_texts: list[str] = field(default_factory=list)   # what was embedded
     item_vectors: np.ndarray | None = None      # (n_items, d), unit rows
     cited_statements: list[str] = field(default_factory=list)
     cited_vectors: np.ndarray | None = None     # (n_cited, d), unit rows
@@ -76,7 +84,7 @@ def load_recent(db: DB, day: date, window_days: int) -> RecentDigests:
     since = (day - timedelta(days=window_days)).isoformat()
     rows = (
         db.table("digest_items")
-        .select("headline, finding_ids, embedding")
+        .select("headline, body, finding_ids, embedding")
         .gte("digest_date", since)
         .lt("digest_date", day.isoformat())
         .execute()
@@ -85,6 +93,7 @@ def load_recent(db: DB, day: date, window_days: int) -> RecentDigests:
     recent = RecentDigests()
     with_vec = [r for r in rows if r.get("embedding")]
     recent.item_headlines = [r["headline"] for r in with_vec]
+    recent.item_texts = [item_text(r) for r in with_vec]
     recent.item_vectors = _unit([r["embedding"] for r in with_vec])
     cited = _finding_vectors(db, [f for r in rows for f in (r.get("finding_ids") or [])])
     recent.cited_statements = [s for s, _ in cited.values()]
@@ -92,30 +101,59 @@ def load_recent(db: DB, day: date, window_days: int) -> RecentDigests:
     return recent
 
 
+class _Budget:
+    def __init__(self, n: int) -> None:
+        self.left = n
+
+
+def _match(
+    vec, matrix: np.ndarray, texts: list[str], text: str, threshold: float,
+    confirm: Confirm | None, budget: _Budget,
+) -> tuple[int, float] | None:
+    """Index and score of the past text `text` repeats, or None. Candidates
+    are the closest few at or above `threshold`; with `confirm`, each must be
+    confirmed (closest first) while the budget lasts."""
+    v = np.asarray(vec, dtype=np.float32)
+    sims = matrix @ (v / (np.linalg.norm(v) or 1.0))
+    for k in np.argsort(-sims)[:CANDIDATES]:
+        k = int(k)
+        if sims[k] < threshold:
+            break
+        if confirm is None:
+            return k, float(sims[k])
+        if budget.left <= 0:
+            return None
+        budget.left -= 1
+        if confirm(text, texts[k]):
+            return k, float(sims[k])
+    return None
+
+
 def drop_repeat_findings(
-    db: DB, findings: list[dict], recent: RecentDigests, threshold: float
+    db: DB, findings: list[dict], recent: RecentDigests, threshold: float,
+    confirm: Confirm | None = None, max_checks: int = 60,
 ) -> tuple[list[dict], list[tuple[dict, str, float]]]:
     """Split tonight's findings into (kept, dropped). A finding is dropped when
-    its embedding is >= threshold similar to a finding a recent digest cited.
-    Findings without an embedding are kept. `dropped` carries the matched
-    statement and score, for the run log."""
+    it repeats a finding a recent digest cited: similarity >= threshold and,
+    with `confirm`, confirmed as the same story. Findings without an
+    embedding are kept. `dropped` carries the matched statement and score,
+    for the run log."""
     if recent.cited_vectors is None or not findings:
         return findings, []
     vecs = _finding_vectors(db, [f["id"] for f in findings])
+    budget = _Budget(max_checks)
     kept: list[dict] = []
     dropped: list[tuple[dict, str, float]] = []
     for f in findings:
         entry = vecs.get(f["id"])
-        if entry is None:
+        hit = None
+        if entry is not None:
+            hit = _match(entry[1], recent.cited_vectors, recent.cited_statements,
+                         f.get("statement") or entry[0], threshold, confirm, budget)
+        if hit is None:
             kept.append(f)
-            continue
-        v = entry[1] / (np.linalg.norm(entry[1]) or 1.0)
-        sims = recent.cited_vectors @ v
-        k = int(sims.argmax())
-        if sims[k] >= threshold:
-            dropped.append((f, recent.cited_statements[k], float(sims[k])))
         else:
-            kept.append(f)
+            dropped.append((f, recent.cited_statements[hit[0]], hit[1]))
     return kept, dropped
 
 
@@ -138,12 +176,16 @@ def drop_repeat_items(
     vectors: dict[tuple[str, int], list[float]],
     recent: RecentDigests,
     threshold: float,
+    confirm: Confirm | None = None,
+    max_checks: int = 30,
 ) -> tuple[dict[str, list[dict]], dict[tuple[str, int], list[float]], list[tuple[dict, str, float]]]:
-    """Drop items >= threshold similar to a recent digest item. Returns the
-    new sections, the vectors re-keyed to the new positions, and what was
-    dropped (item, matched headline, score). Items without a vector stay."""
+    """Drop items that repeat a recent digest item (similarity >= threshold
+    and, with `confirm`, confirmed as the same story). Returns the new
+    sections, the vectors re-keyed to the new positions, and what was dropped
+    (item, matched headline, score). Items without a vector stay."""
     if recent.item_vectors is None:
         return sections, vectors, []
+    budget = _Budget(max_checks)
     new_sections: dict[str, list[dict]] = {}
     new_vectors: dict[tuple[str, int], list[float]] = {}
     dropped: list[tuple[dict, str, float]] = []
@@ -152,11 +194,11 @@ def drop_repeat_items(
         for i, item in enumerate(items):
             vec = vectors.get((section, i))
             if vec is not None:
-                v = np.asarray(vec, dtype=np.float32)
-                sims = recent.item_vectors @ (v / (np.linalg.norm(v) or 1.0))
-                k = int(sims.argmax())
-                if sims[k] >= threshold:
-                    dropped.append((item, recent.item_headlines[k], float(sims[k])))
+                texts = recent.item_texts or recent.item_headlines
+                hit = _match(vec, recent.item_vectors, texts, item_text(item),
+                             threshold, confirm, budget)
+                if hit is not None:
+                    dropped.append((item, recent.item_headlines[hit[0]], hit[1]))
                     continue
                 new_vectors[(section, len(kept))] = vec
             kept.append(item)
