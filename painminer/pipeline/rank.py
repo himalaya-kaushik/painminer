@@ -75,34 +75,14 @@ class RankSummary:
 
 
 def rank_clusters(db: DB) -> RankSummary:
-    """Recompute and write score + score_version for every cluster. Idempotent."""
-    summary = RankSummary()
-    now = datetime.now(tz=timezone.utc)
-    start = 0
-    PAGE = 1000
-    while True:
-        rows = (
-            db.table("clusters")
-            .select("id, kind, sources_seen, days_seen, mention_count, last_seen")
-            .order("id")
-            .range(start, start + PAGE - 1)
-            .execute()
-            .data
-        )
-        if not rows:
-            break
-        for c in rows:
-            f = cluster_features(c, now=now)
-            score = recurrence_score(f["n_sources"], f["n_days"],
-                                     f["mention_count"], f["recent"])
-            db.table("clusters").update(
-                {"score": score, "score_version": SCORE_VERSION}
-            ).eq("id", c["id"]).execute()
-            summary.ranked += 1
-        if len(rows) < PAGE:
-            break
-        start += PAGE
-    return summary
+    """Recompute and write score + score_version for every cluster. Idempotent.
+
+    The formula runs inside Postgres (rank_clusters() in sql/batch_writes.sql,
+    which mirrors recurrence_score): one round trip instead of one UPDATE per
+    cluster, which took 25 minutes at ~5,300 clusters.
+    """
+    n = db.client.rpc("rank_clusters", {"p_version": SCORE_VERSION}).execute().data
+    return RankSummary(ranked=n or 0)
 
 
 def main() -> None:

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from typing import Callable
 
 import numpy as np
 
@@ -41,9 +42,14 @@ class ClusterSummary:
 
 @dataclass
 class _Cluster:
-    id: int
+    id: int | None           # None until written: a cluster founded this run
     centroid: np.ndarray
     statement: str
+    anchor: int | None = None  # founding finding's id, for clusters founded this run
+
+    def ref(self) -> dict:
+        """How apply_clustering() names this cluster in a row."""
+        return {"cluster_id": self.id} if self.id is not None else {"anchor": self.anchor}
 
 
 def decide(best_sim: float | None, merge_threshold: float, tiebreak_low: float) -> str:
@@ -106,21 +112,45 @@ def _unclustered(db: DB) -> list[dict]:
 
 
 def cluster_findings(db: DB, llm: LLM, config: Config) -> ClusterSummary:
-    """Assign every embedded, unclustered finding to a cluster. Idempotent."""
-    summary = ClusterSummary()
+    """Assign every embedded, unclustered finding to a cluster. Idempotent.
+
+    Decisions are made in memory, in order (a finding can join a cluster an
+    earlier finding founded this run), then written in ONE apply_clustering()
+    call (sql/batch_writes.sql) — one transaction, so a failure writes nothing
+    and the next run redoes the batch. It used to be 2-3 round trips per
+    finding, ~9 minutes a night.
+    """
     findings = _unclustered(db)
     if not findings:
-        return summary
+        return ClusterSummary()
 
     sources = _source_map(db, [f["item_id"] for f in findings])
+    rows, summary = plan_clustering(
+        findings, sources, lambda kind: _load_kind(db, kind), llm, config
+    )
     today = datetime.now(tz=timezone.utc).date().isoformat()
+    n = db.client.rpc("apply_clustering", {"p_rows": rows, "p_seen_on": today}).execute().data
+    summary.new_mentions = n or 0
+    return summary
+
+
+def plan_clustering(
+    findings: list[dict],
+    sources: dict[int, str],
+    load_kind: Callable[[str], list[_Cluster]],
+    llm: LLM,
+    config: Config,
+) -> tuple[list[dict], ClusterSummary]:
+    """The in-memory pass: one apply_clustering() row per finding, in order."""
+    summary = ClusterSummary()
+    rows: list[dict] = []
     cache: dict[str, list[_Cluster]] = {}          # kind -> clusters (grows in-run)
 
     for f in findings:
         vec = _normalize(parse_vector(f["embedding"]))
         kind = f["kind"]
         if kind not in cache:
-            cache[kind] = _load_kind(db, kind)
+            cache[kind] = load_kind(kind)
         candidates = cache[kind]
 
         best: _Cluster | None = None
@@ -144,26 +174,19 @@ def cluster_findings(db: DB, llm: LLM, config: Config) -> ClusterSummary:
                 summary.tiebreak_merges += 1
 
         if merge_into is None:
-            cid = db.client.rpc("create_cluster", {
-                "p_kind": kind,
-                "p_statement": f["statement"],
-                "p_centroid": f["embedding"],       # anchor on this member
-            }).execute().data
-            cache[kind].append(_Cluster(cid, vec, f["statement"]))
+            # Anchored on this member; Postgres creates it from this finding's row.
+            merge_into = _Cluster(None, vec, f["statement"], anchor=f["id"])
+            cache[kind].append(merge_into)
             summary.new_clusters += 1
-        else:
-            cid = merge_into.id
 
-        db.table("findings").update({"cluster_id": cid}).eq("id", f["id"]).execute()
-        source = sources.get(f["item_id"], "unknown")
-        is_new = db.client.rpc("record_mention", {
-            "p_cluster_id": cid, "p_source": source, "p_seen_on": today,
-        }).execute().data
-        if is_new:
-            summary.new_mentions += 1
+        rows.append({
+            "finding_id": f["id"],
+            "source": sources.get(f["item_id"], "unknown"),
+            **merge_into.ref(),
+        })
         summary.clustered += 1
 
-    return summary
+    return rows, summary
 
 
 def main() -> None:

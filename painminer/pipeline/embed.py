@@ -63,10 +63,11 @@ def embed_findings(db: DB, embedder: Embedder, batch_size: int = 64) -> int:
         if not rows:
             break
         vecs = embedder.encode([r["statement"] for r in rows])
-        for row, vec in zip(rows, vecs):
-            db.client.rpc(
-                "set_embedding", {"p_id": row["id"], "p_vec": format_vector(vec)}
-            ).execute()
+        # One round trip per batch, not per finding (sql/batch_writes.sql).
+        db.client.rpc("set_embeddings", {
+            "p_ids": [r["id"] for r in rows],
+            "p_vecs": [format_vector(v) for v in vecs],
+        }).execute()
         total += len(rows)
         if len(rows) < batch_size:
             break
