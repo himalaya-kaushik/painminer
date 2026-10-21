@@ -67,13 +67,24 @@ def _normalize(vec: np.ndarray) -> np.ndarray:
 
 
 def _load_kind(db: DB, kind: str) -> list[_Cluster]:
-    rows = (
-        db.table("clusters")
-        .select("id, centroid, canonical_statement")
-        .eq("kind", kind)
-        .execute()
-        .data
-    )
+    # Paged: PostgREST caps an unpaged select at 1000 rows, which silently hid
+    # two thirds of the `research` clusters from matching (2,935 of them).
+    rows: list[dict] = []
+    start = 0
+    while True:
+        page = (
+            db.table("clusters")
+            .select("id, centroid, canonical_statement")
+            .eq("kind", kind)
+            .order("id")
+            .range(start, start + PAGE - 1)
+            .execute()
+            .data
+        )
+        rows.extend(page)
+        if len(page) < PAGE:
+            break
+        start += PAGE
     out = []
     for r in rows:
         if r["centroid"]:

@@ -152,8 +152,20 @@ def run_scan(
     def judge_progress(js: judge_stage.JudgeRunSummary) -> None:
         progress(f"Judging: {js.items_judged} judged, {js.findings_created} findings…")
 
-    js = judge_stage.run_judge(db, llm, config, progress=judge_progress,
-                               max_items=max_items)
+    # Every judged item is committed as it goes, so a mid-judge failure (e.g. a
+    # Supabase blip) must not throw away the night: record it and carry on to
+    # synthesis with whatever was committed. A Machine B outage (PreflightError)
+    # still aborts — synthesis needs the same LLM, and the run must fail loudly.
+    try:
+        js = judge_stage.run_judge(db, llm, config, progress=judge_progress,
+                                   max_items=max_items)
+    except judge_stage.PreflightError:
+        raise
+    except Exception as exc:
+        summary.stage_errors["judge"] = f"{type(exc).__name__}: {exc}"
+        progress(f"Judge FAILED (non-fatal, digest continues): {exc}")
+        js = judge_stage.JudgeRunSummary()
+        fetch_started_at = {}      # judge didn't finish: leave watermarks alone
     summary.judge_seconds = time.time() - t0
     summary.judged = js.items_judged
     summary.empty = js.empty_results
