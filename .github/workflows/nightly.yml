@@ -35,9 +35,10 @@ jobs:
   # run so it does not sit waiting forever. This used to be a separate workflow
   # on its own cron; the two crons drifted independently and the guard killed a
   # legitimate run, so it now measures from THIS run's own start.
+  # The approval window is 4 hours: 21:45 to 01:45 IST.
   guard:
     runs-on: ubuntu-latest
-    timeout-minutes: 130
+    timeout-minutes: 250
     permissions:
       actions: write
     steps:
@@ -49,7 +50,7 @@ jobs:
           RUN_URL:          ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          deadline=$(( SECONDS + 120*60 ))
+          deadline=$(( SECONDS + 240*60 ))
           seen_pending=0
 
           while [ "$SECONDS" -lt "$deadline" ]; do
@@ -69,7 +70,7 @@ jobs:
             exit 0
           fi
 
-          echo "gate not approved within 120 minutes, cancelling run"
+          echo "gate not approved within 240 minutes, cancelling run"
           curl -sS -X POST             "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage"             -d chat_id="${TELEGRAM_CHAT_ID}"             -d text="Night skipped: nightly run was never approved. See: ${RUN_URL}"             >/dev/null || true
           gh api -X POST "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/cancel"
 
