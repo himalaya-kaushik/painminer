@@ -68,6 +68,7 @@ def fetch_source(
     since_ts: int | None = None,
     until_ts: int | None = None,
     on_page: Callable[[int, int], None] | None = None,
+    max_catchup_days: int = 0,
 ) -> FetchSummary:
     """Fetch new items for one source. Returns counts; leaves the watermark."""
     source = db.get("sources", name=source_name)
@@ -78,6 +79,11 @@ def fetch_source(
 
     started_at = datetime.now(tz=timezone.utc)
     since = since_ts if since_ts is not None else _watermark_epoch(source)
+    # Bound the catch-up window: items older than this are skipped, not
+    # queued (see Config.fetch_max_catchup_days). An explicit since_ts wins.
+    if since_ts is None and max_catchup_days > 0:
+        floor = int(started_at.timestamp()) - max_catchup_days * 86400
+        since = max(since, floor)
 
     fetched = 0
     inserted = 0
