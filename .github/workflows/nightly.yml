@@ -19,9 +19,12 @@ env:
   LLM_MODEL:   qwen/qwen3.6-35b-a3b
   EMBED_MODEL: text-embedding-bge-small-en-v1.5
 
-concurrency:
-  group: nightly
-  cancel-in-progress: false
+# No run-level `concurrency:` on purpose. It used to be here, and when one
+# run's guard died (2026-11-23) that run sat at the approval gate for 17 days;
+# every later run queued behind it as "pending" and GitHub cancelled each one
+# after 24h, before even its guard could start. The lock now lives on the
+# `run` job only, so gate and guard always start and the guard can clear stale
+# runs.
 
 jobs:
   gate:
@@ -42,6 +45,24 @@ jobs:
     permissions:
       actions: write
     steps:
+      # Self-heal: cancel any OLDER nightly run still at the approval gate
+      # (status "waiting") and more than 6h old. Its own guard should have done it; this catches
+      # the case where that guard crashed.
+      - name: Cancel stale nightly runs left at the gate
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/${{ github.repository }}/actions/workflows/nightly.yml/runs?status=waiting&per_page=20" \
+            --jq '.workflow_runs[]
+                  | select(.id != ${{ github.run_id }})
+                  | select((.created_at | fromdateiso8601) < (now - 6*3600))
+                  | .id' |
+          while read -r id; do
+            echo "cancelling stale run $id"
+            gh api -X POST "repos/${{ github.repository }}/actions/runs/$id/cancel" || true
+          done
+
       - name: Cancel run if the gate is never approved
         env:
           GH_TOKEN:         ${{ secrets.GITHUB_TOKEN }}
@@ -54,7 +75,16 @@ jobs:
           seen_pending=0
 
           while [ "$SECONDS" -lt "$deadline" ]; do
-            pending=$(gh api               "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/pending_deployments"               --jq 'length' 2>/dev/null || echo 0)
+            # A failed API call must never kill the guard (that is how the
+            # 2026-11-23 run was left at the gate): treat anything that is
+            # not a plain number as "unknown" and poll again.
+            pending=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/pending_deployments" \
+              --jq 'length' 2>/dev/null) || pending=""
+            if ! [[ "$pending" =~ ^[0-9]+$ ]]; then
+              echo "pending_deployments lookup failed, retrying"
+              sleep 60
+              continue
+            fi
 
             if [ "$pending" -gt 0 ]; then
               seen_pending=1
@@ -72,11 +102,18 @@ jobs:
 
           echo "gate not approved within 240 minutes, cancelling run"
           curl -sS -X POST             "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage"             -d chat_id="${TELEGRAM_CHAT_ID}"             -d text="Night skipped: nightly run was never approved. See: ${RUN_URL}"             >/dev/null || true
-          gh api -X POST "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/cancel"
+          for _ in 1 2 3; do
+            gh api -X POST "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/cancel" && exit 0
+            sleep 30
+          done
+          exit 1
 
   run:
     needs: gate
     runs-on: ubuntu-latest
+    concurrency:
+      group: nightly-pipeline
+      cancel-in-progress: false
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

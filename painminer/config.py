@@ -79,7 +79,7 @@ class Config:
     # another LM Studio alias for the same weights (a request for it comes back
     # `served as: qwen-extract`, byte-identical output). The digest quality win
     # attributed to it actually came from de-parroting SYNTHESIS_SYSTEM_PROMPT.
-    synthesis_max_tokens: int = 8000             # room for a full briefing
+    synthesis_max_tokens: int = 12000            # room for a full briefing (8000 truncated a 250-finding night)
     # Pass 3 is one long call and scales with the findings block: it took
     # ~149s on a ~33k-char prompt, so a backlog night (hundreds of findings)
     # needs real headroom or the digest dies after the whole judge pass.

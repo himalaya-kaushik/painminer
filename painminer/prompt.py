@@ -508,13 +508,24 @@ Return a JSON object with keys night_summary, patterns, papers,
 worth_reading, shipped, market, gaps, someone_built. Each section is an array
 of {headline, body, topic, finding_ids}."""
 
+# Output bounds enforced by the JSON schema (LM Studio's grammar honours
+# maxItems). The digest keeps at most digest_total_cap items anyway, so letting
+# the model write dozens per section only burns the token budget: on a 250-
+# finding night the uncapped briefing ran past max_tokens and was truncated.
+SYNTHESIS_MAX_IDS_PER_ITEM = 8
+SYNTHESIS_MAX_ITEMS_PER_SECTION = 6
+
 _SYNTHESIS_ITEM_SCHEMA = {
     "type": "object",
     "properties": {
         "headline": {"type": "string"},
         "body": {"type": "string"},
         "topic": {"type": "string"},
-        "finding_ids": {"type": "array", "items": {"type": "integer"}},
+        # maxItems bounds the constrained decoder: on 2026-11-10 the model
+        # looped "9918, 9919, 9920, ..." in one finding_ids array until it hit
+        # max_tokens, and the whole digest was lost as unparseable.
+        "finding_ids": {"type": "array", "items": {"type": "integer"},
+                        "maxItems": SYNTHESIS_MAX_IDS_PER_ITEM},
     },
     "required": ["headline", "body", "topic", "finding_ids"],
     "additionalProperties": False,
@@ -531,7 +542,8 @@ SYNTHESIS_SCHEMA = {
     "type": "object",
     "properties": {
         "night_summary": {"type": "string"},
-        **{s: {"type": "array", "items": _SYNTHESIS_ITEM_SCHEMA}
+        **{s: {"type": "array", "items": _SYNTHESIS_ITEM_SCHEMA,
+               "maxItems": SYNTHESIS_MAX_ITEMS_PER_SECTION}
            for s in SYNTHESIS_SECTIONS},
     },
     "required": ["night_summary", *SYNTHESIS_SECTIONS],
