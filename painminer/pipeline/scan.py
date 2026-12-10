@@ -130,7 +130,7 @@ def run_scan(
     for s in sources:
         name = s["name"]
         try:
-            fs = fetch_source(db, name)
+            fs = fetch_source(db, name, max_catchup_days=config.fetch_max_catchup_days)
             fetch_started_at[name] = fs.started_at
             summary.per_source[name] = fs.items_inserted
             summary.items_fetched += fs.items_inserted

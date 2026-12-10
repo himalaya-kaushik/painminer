@@ -29,6 +29,12 @@ class Config:
     # there is nothing to budget against; set a positive value only to bound a
     # cloud/cron run.
     max_run_minutes: int = 0
+    # Fetch never reaches back further than this many days, however old a
+    # source's watermark is. After a pause (the nightly was off 2026-11-10 to
+    # 2026-12-17) an uncapped window pulls weeks of items, the judge cannot
+    # drain them inside the job timeout, the watermark never advances, and
+    # every night repeats the same doomed backlog. 0 = no cap.
+    fetch_max_catchup_days: int = 2
     # Per-call timeout (§7.6). MUST exceed Machine B's cold start: warmup was
     # measured at 53.7s, and LM Studio evicts/reloads models when several are
     # resident against its memory ceiling — so any call landing during a reload
@@ -149,6 +155,8 @@ def load_config() -> Config:
 
     # Optional overrides.
     optional: dict[str, object] = {}
+    if os.getenv("FETCH_MAX_CATCHUP_DAYS"):
+        optional["fetch_max_catchup_days"] = int(os.environ["FETCH_MAX_CATCHUP_DAYS"])
     if os.getenv("MAX_RUN_MINUTES"):
         optional["max_run_minutes"] = int(os.environ["MAX_RUN_MINUTES"])
     if os.getenv("LLM_TIMEOUT_SECONDS"):
