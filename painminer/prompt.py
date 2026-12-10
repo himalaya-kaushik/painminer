@@ -502,7 +502,8 @@ Writing rules (these matter as much as what you select):
   sentence instead.
 - Quote source text only when the quote carries something a summary cannot.
 - Cite the finding ids that support each item in `finding_ids` (the numbers
-  in brackets in the input). Every item must cite at least one.
+  in brackets in the input). Every item must cite at least one and at most
+  8. Write at most 6 items in any one section.
 
 Return a JSON object with keys night_summary, patterns, papers,
 worth_reading, shipped, market, gaps, someone_built. Each section is an array
